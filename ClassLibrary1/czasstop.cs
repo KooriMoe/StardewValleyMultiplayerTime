@@ -78,11 +78,13 @@ namespace MultiplayerTime
         /// <summary>The mod entry point, called after the mod is first loaded.</summary>
         /// <param name="helper">Provides simplified APIs for writing mods.</param>
         int timeinterval = 0;
-        int SKL = 0;
-        int SKH = 0;
         bool SKTime = true;
         bool JustPaused = false;
         bool JustUnpaused = false;
+        bool invincibilityHeld = false;
+        bool savedInvincible = false;
+        int savedInvincibilityTimer = 0;
+        int savedInvincibilityDuration = 0;
         readonly List<Potwory> potwory = new();
         readonly List<PlayerList> Gracze = new();
         readonly PlayerList Me = new(0);
@@ -238,6 +240,7 @@ namespace MultiplayerTime
                         Helper.Events.Display.RenderingHud -= this.PreRenderHud;
                         Helper.Events.Display.RenderedHud -= this.PostRenderHud;
                         Helper.Events.Display.Rendered -= this.RenderClock;
+                        RestoreInvincibility();
                         this.Helper.WriteConfig(Config);
                         if (Context.IsWorldReady)
                         {
@@ -378,11 +381,6 @@ namespace MultiplayerTime
                         }
                         potwor.monster.Health = potwor.Health;
                     }
-                    foreach (Farmer gracz in Game1.getOnlineFarmers())
-                    {
-                        gracz.temporarilyInvincible = false;
-                        gracz.temporaryInvincibilityTimer = 0;
-                    }
                     potwory.Clear();
                     locations.Clear();
                 }
@@ -438,6 +436,7 @@ namespace MultiplayerTime
         public void OnTitle(object sender, ReturnedToTitleEventArgs e)
         {
             Gracze.Clear();
+            invincibilityHeld = false;
         }
 
         private void PreRenderHud(object sender, EventArgs e)
@@ -505,27 +504,6 @@ namespace MultiplayerTime
                     this.Helper.Multiplayer.SendMessage(0, "pause?", modIDs: new[] { this.ModManifest.UniqueID });
                     Me.message = 0;
                 }
-                if (Game1.player.currentLocation is MineShaft && (Game1.player.currentLocation as MineShaft).getMineArea() == 121)
-                {
-                    if (Game1.player.currentLocation.map.GetLayer("Buildings").Tiles[(int)Game1.currentCursorTile.X, (int)Game1.currentCursorTile.Y] != null && Game1.player.currentLocation.map.GetLayer("Buildings").Tiles[(int)Game1.currentCursorTile.X, (int)Game1.currentCursorTile.Y].TileIndex == 174)
-                    {
-                        SKL = (Game1.player.currentLocation as MineShaft).mineLevel;
-                        SKH = Game1.player.health;
-                    }
-                    if ((Game1.player.currentLocation as MineShaft).mineLevel - SKL == 1)
-                    {
-                        SKL = 0;
-                    }
-                    else if (SKL != 0 && (Game1.player.currentLocation as MineShaft).mineLevel - SKL > 1 && SKH == Game1.player.health)
-                    {
-                        Game1.player.health = Math.Max(1, SKH - ((Game1.player.currentLocation as MineShaft).mineLevel - SKL) * 3);
-                        SKL = 0;
-                    }
-                }
-                else
-                {
-                    SKL = 0;
-                }
                 if (paused && ShouldTimePass())
                 {
                     JustUnpaused = true;
@@ -534,6 +512,7 @@ namespace MultiplayerTime
                 {
                     JustPaused = true;
                 }
+                UpdateInvincibility();
                 if (JustPaused)
                 {
                     foreach (Buff value in Game1.player.buffs.AppliedBuffs.Values)
@@ -680,8 +659,6 @@ namespace MultiplayerTime
                             }
                             foreach (Farmer gracz in Game1.getOnlineFarmers())
                             {
-                                gracz.temporarilyInvincible = true;
-                                gracz.temporaryInvincibilityTimer = 0;
                                 if (gracz.currentLocation != null)
                                 {
                                     if (!locations.Contains(gracz.currentLocation))
@@ -798,11 +775,6 @@ namespace MultiplayerTime
                                 }
                                 potwor.monster.Health = potwor.Health;
                             }
-                            foreach (Farmer gracz in Game1.getOnlineFarmers())
-                            {
-                                gracz.temporarilyInvincible = false;
-                                gracz.temporaryInvincibilityTimer = 0;
-                            }
                             potwory.Clear();
                             locations.Clear();
                         }
@@ -831,6 +803,43 @@ namespace MultiplayerTime
             }
         }
 
+        /// <summary>Protect the local player while time is frozen, then give back the invincibility they had before.</summary>
+        /// <remarks>Invincibility isn't synced between players, so each player's game has to handle its own.</remarks>
+        private void UpdateInvincibility()
+        {
+            if (!Context.HasRemotePlayers || ShouldTimePass())
+            {
+                RestoreInvincibility();
+                return;
+            }
+
+            Farmer player = Game1.player;
+
+            // The game cleared or granted its own invincibility (e.g. a warp) during the freeze, so keep that state instead.
+            bool changedByGame = !player.temporarilyInvincible || player.temporaryInvincibilityTimer < 0;
+            if (!invincibilityHeld || changedByGame)
+            {
+                savedInvincible = player.temporarilyInvincible;
+                savedInvincibilityTimer = player.temporaryInvincibilityTimer;
+                savedInvincibilityDuration = player.currentTemporaryInvincibilityDuration;
+                invincibilityHeld = true;
+            }
+            player.temporarilyInvincible = true;
+            player.temporaryInvincibilityTimer = 0;
+        }
+
+        private void RestoreInvincibility()
+        {
+            if (!invincibilityHeld)
+            {
+                return;
+            }
+            Game1.player.temporarilyInvincible = savedInvincible;
+            Game1.player.temporaryInvincibilityTimer = savedInvincibilityTimer;
+            Game1.player.currentTemporaryInvincibilityDuration = savedInvincibilityDuration;
+            invincibilityHeld = false;
+        }
+
         private static string[] MonsterInfo(string name)
         {
             if (name == "Haunted Skull")
@@ -845,10 +854,12 @@ namespace MultiplayerTime
             {
                 return MonsterInfo("Rock Crab");
             }
-            return Game1.content.Load<Dictionary<string, string>>("Data\\Monsters")[name].Split(new char[]
+            Dictionary<string, string> monsters = Game1.content.Load<Dictionary<string, string>>("Data\\Monsters");
+            if (!monsters.TryGetValue(name, out string info))
             {
-                '/'
-            });
+                info = monsters["Green Slime"];
+            }
+            return info.Split('/');
         }
 
         private bool ShouldTimePass()
