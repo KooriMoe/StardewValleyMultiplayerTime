@@ -62,6 +62,21 @@ namespace MultiplayerTime
             Health = h;
         }
     }
+
+    public class FrozenMonster
+    {
+        public Monster monster;
+        public int speed;
+        public int threshold;
+
+        public FrozenMonster(Monster m)
+        {
+            monster = m;
+            speed = m.Speed;
+            threshold = m.moveTowardPlayerThreshold.Value;
+        }
+    }
+
     public interface IGenericModConfigMenuAPI
     {
         void Register(IManifest mod, Action reset, Action save, bool titleScreenOnly = false);
@@ -79,13 +94,15 @@ namespace MultiplayerTime
         /// <param name="helper">Provides simplified APIs for writing mods.</param>
         int timeinterval = 0;
         bool SKTime = true;
-        bool JustPaused = false;
-        bool JustUnpaused = false;
+        bool handlersActive = false;
+        bool buffsFrozen = false;
+        bool worldFrozen = false;
         bool invincibilityHeld = false;
         bool savedInvincible = false;
         int savedInvincibilityTimer = 0;
         int savedInvincibilityDuration = 0;
         readonly List<Potwory> potwory = new();
+        readonly List<FrozenMonster> frozenMonsters = new();
         readonly List<PlayerList> Gracze = new();
         readonly PlayerList Me = new(0);
         readonly List<GameLocation> locations = new();
@@ -149,14 +166,8 @@ namespace MultiplayerTime
                 hourFormat = false;
             }
 
-            if (this.Config.Active)
-            {
-                Helper.Events.GameLoop.UpdateTicked += this.GameEvents_UpdateTick;
-                Helper.Events.Display.RenderingHud += this.PreRenderHud;
-                Helper.Events.Display.RenderedHud += this.PostRenderHud;
-                Helper.Events.Display.Rendered += this.RenderClock;
-                Helper.Events.GameLoop.DayStarted += this.Statement;
-            }
+            ApplyActive();
+            Helper.Events.GameLoop.DayStarted += this.Statement;
             Helper.Events.GameLoop.GameLaunched += OnLaunched;
             Helper.Events.Input.ButtonPressed += new EventHandler<ButtonPressedEventArgs>(this.ButtonPressed);
             Helper.Events.Multiplayer.PeerConnected += this.PlayerConnected;
@@ -173,7 +184,11 @@ namespace MultiplayerTime
             api.Register(
                 mod: this.ModManifest,
                 reset: () => this.Config = new ModConfig(),
-                save: () => this.Helper.WriteConfig(Config)
+                save: () =>
+                {
+                    this.Helper.WriteConfig(Config);
+                    ApplyActive();
+                }
             );
 
             api.AddKeybind(
@@ -227,45 +242,58 @@ namespace MultiplayerTime
             );
         }
 
+        /// <summary>Start or stop the mod to match the config.</summary>
+        private void ApplyActive()
+        {
+            if (this.Config.Active == handlersActive)
+            {
+                return;
+            }
+            handlersActive = this.Config.Active;
+
+            if (handlersActive)
+            {
+                Helper.Events.GameLoop.UpdateTicked += this.GameEvents_UpdateTick;
+                Helper.Events.Display.RenderingHud += this.PreRenderHud;
+                Helper.Events.Display.RenderedHud += this.PostRenderHud;
+                Helper.Events.Display.Rendered += this.RenderClock;
+                if (Context.IsWorldReady)
+                {
+                    Game1.chatBox.addMessage("Multiplayer time Mod turned on", Color.White);
+                }
+            }
+            else
+            {
+                Helper.Events.GameLoop.UpdateTicked -= this.GameEvents_UpdateTick;
+                Helper.Events.Display.RenderingHud -= this.PreRenderHud;
+                Helper.Events.Display.RenderedHud -= this.PostRenderHud;
+                Helper.Events.Display.Rendered -= this.RenderClock;
+                if (Context.IsWorldReady)
+                {
+                    RestoreInvincibility();
+                    UnfreezeWorld();
+                    buffs.Clear();
+                    buffsFrozen = false;
+                    Game1.chatBox.addMessage("Multiplayer time Mod turned off", Color.White);
+                    this.Helper.Multiplayer.SendMessage(-1, "pause?", modIDs: new[] { this.ModManifest.UniqueID });
+                    Me.message = -1;
+                }
+            }
+        }
+
         private void ButtonPressed(object sender, ButtonPressedEventArgs e)
         {
             if (Context.IsWorldReady)
             {
                 if (e.Button == this.Config.ActivationKey)
                 {
-                    if (this.Config.Active)
-                    {
-                        this.Config.Active = false;
-                        Helper.Events.GameLoop.UpdateTicked -= this.GameEvents_UpdateTick;
-                        Helper.Events.Display.RenderingHud -= this.PreRenderHud;
-                        Helper.Events.Display.RenderedHud -= this.PostRenderHud;
-                        Helper.Events.Display.Rendered -= this.RenderClock;
-                        RestoreInvincibility();
-                        this.Helper.WriteConfig(Config);
-                        if (Context.IsWorldReady)
-                        {
-                            Game1.chatBox.addMessage("Multiplayer time Mod turned off", Color.White);
-                            this.Helper.Multiplayer.SendMessage(-1, "pause?", modIDs: new[] { this.ModManifest.UniqueID });
-                            Me.message = -1;
-                        }
-                    }
-                    else
-                    {
-                        this.Config.Active = true;
-                        Helper.Events.GameLoop.UpdateTicked += this.GameEvents_UpdateTick;
-                        Helper.Events.Display.RenderingHud += this.PreRenderHud;
-                        Helper.Events.Display.RenderedHud += this.PostRenderHud;
-                        Helper.Events.Display.Rendered += this.RenderClock;
-                        this.Helper.WriteConfig(Config);
-                        if (Context.IsWorldReady)
-                        {
-                            Game1.chatBox.addMessage("Multiplayer time Mod turned on", Color.White);
-                        }
-                    }
+                    this.Config.Active = !this.Config.Active;
+                    this.Helper.WriteConfig(Config);
+                    ApplyActive();
                 }
                 if (e.Button == SButton.MouseLeft && this.Config.Active && Context.HasRemotePlayers)
                 {
-                    if (new Rectangle((int)((Game1.dayTimeMoneyBox.position.X + PasekPosition.X + 24) * Game1.options.uiScale), (int)((Game1.dayTimeMoneyBox.position.Y + PasekPosition.Y + (Game1.options.zoomButtons ? 52 : 24)) * Game1.options.uiScale), (int)(108 * Game1.options.uiScale), (int)(24 * Game1.options.uiScale)).Contains(Game1.getMouseX(), Game1.getMouseY()))
+                    if (new Rectangle((int)((Game1.dayTimeMoneyBox.position.X + PasekPosition.X + 24) * Game1.options.uiScale), (int)((Game1.dayTimeMoneyBox.position.Y + PasekPosition.Y + (Game1.options.zoomButtons ? 52 : 24) + (this.Config.UiInfoSuite ? 44 : 0)) * Game1.options.uiScale), (int)(108 * Game1.options.uiScale), (int)(24 * Game1.options.uiScale)).Contains(Game1.getMouseX(), Game1.getMouseY()))
                     {
                         foreach (PlayerList gracz in Gracze)
                         {
@@ -297,19 +325,21 @@ namespace MultiplayerTime
             {
                 Game1.chatBox.addMessage("Multiplayer time Mod turned off", Color.White);
             }
-            Gracze.Clear();
+            // Keep the states we already know: other players only send theirs when it changes.
+            Me.PlayerID = Game1.player.UniqueMultiplayerID;
+            Gracze.RemoveAll(g => g != Me && (g.PlayerID == Me.PlayerID || !Game1.getOnlineFarmers().Any(f => f.UniqueMultiplayerID == g.PlayerID)));
+            if (!Gracze.Contains(Me))
+            {
+                Gracze.Insert(0, Me);
+            }
             foreach (Farmer farmer in Game1.getOnlineFarmers())
             {
-                if (Game1.player.UniqueMultiplayerID == farmer.UniqueMultiplayerID)
-                {
-                    Me.PlayerID = farmer.UniqueMultiplayerID;
-                    Gracze.Add(Me);
-                }
-                else
+                if (!Gracze.Any(g => g.PlayerID == farmer.UniqueMultiplayerID))
                 {
                     Gracze.Add(new PlayerList(farmer.UniqueMultiplayerID));
                 }
             }
+            this.Helper.Multiplayer.SendMessage(true, "state?", modIDs: new[] { this.ModManifest.UniqueID });
         }
 
         private void PlayerConnected(object sender, PeerConnectedEventArgs e)
@@ -318,95 +348,36 @@ namespace MultiplayerTime
             {
                 if (e.Peer.GetMod("lolmaj.MultiplayerTime") == null)
                 {
-                    Game1.chatBox.addMessage(Game1.getOnlineFarmers().FirstOrDefault(p => p.UniqueMultiplayerID == e.Peer.PlayerID)?.Name ?? e.Peer.PlayerID.ToString() + " does not have Multiplayer Time mod", Color.Red);
+                    string name = Game1.getOnlineFarmers().FirstOrDefault(p => p.UniqueMultiplayerID == e.Peer.PlayerID)?.Name ?? e.Peer.PlayerID.ToString();
+                    Game1.chatBox.addMessage(name + " does not have Multiplayer Time mod", Color.Red);
                 }
             }
         }
 
         private void PlayerDisconnected(object sender, PeerDisconnectedEventArgs e)
         {
-            bool paused = !ShouldTimePass();
-            for (int i = Gracze.Count - 1; i >= 0; i--)
-            {
-                if (Gracze[i].PlayerID == e.Peer.PlayerID)
-                {
-                    Gracze.RemoveAt(i);
-                }
-            }
-            if (paused && ShouldTimePass())
-            {
-                JustUnpaused = true;
-            }
-            if (!paused && !ShouldTimePass())
-            {
-                JustPaused = true;
-            }
-            if (Context.IsMainPlayer)
-            {
-                if (!Context.HasRemotePlayers)
-                {
-                    foreach (GameLocation location in locations)
-                    {
-                        foreach (Character Monsters in location.characters)
-                        {
-                            if (Monsters is Monster)
-                            {
-                                if (Monsters.Speed == 0)
-                                {
-                                    Monsters.Speed = Convert.ToInt32(MonsterInfo(Monsters.Name)[10]);
-                                    if (Monsters is Spiker)
-                                    {
-                                        Monsters.Speed = 14;
-                                    }
-                                    if (Monsters is GreenSlime || Monsters is SquidKid)
-                                    {
-                                        (Monsters as Monster).moveTowardPlayer(Convert.ToInt32(MonsterInfo(Monsters.Name)[9]));
-                                    }
-                                }
-                            }
-                        }
-                        for (int k = location.TemporarySprites.Count - 1; k >= 0; k--)
-                        {
-                            if (location.TemporarySprites[k].bombRadius > 0)
-                            {
-                                location.TemporarySprites[k].paused = false;
-                            }
-                        }
-                    }
-                    foreach (Potwory potwor in potwory)
-                    {
-                        if (potwor.monster is DinoMonster)
-                        {
-                            (potwor.monster as DinoMonster).totalFireTime = potwor.info + 500;
-                        }
-                        potwor.monster.Health = potwor.Health;
-                    }
-                    potwory.Clear();
-                    locations.Clear();
-                }
-            }
+            Gracze.RemoveAll(g => g.PlayerID == e.Peer.PlayerID);
         }
 
         public void OnModMessageRecieved(object sender, ModMessageReceivedEventArgs e)
         {
-            bool paused = !ShouldTimePass();
-            if (e.FromModID == this.ModManifest.UniqueID && e.Type == "pause?")
+            if (e.FromModID != this.ModManifest.UniqueID)
             {
-                foreach (PlayerList gracz in Gracze)
+                return;
+            }
+            if (e.Type == "state?")
+            {
+                this.Helper.Multiplayer.SendMessage(Me.message, "pause?", modIDs: new[] { this.ModManifest.UniqueID }, playerIDs: new[] { e.FromPlayerID });
+            }
+            else if (e.Type == "pause?")
+            {
+                PlayerList gracz = Gracze.FirstOrDefault(g => g.PlayerID == e.FromPlayerID);
+                if (gracz == null)
                 {
-                    if (gracz.PlayerID == e.FromPlayerID)
-                    {
-                        gracz.message = e.ReadAs<int>();
-                    }
+                    gracz = new PlayerList(e.FromPlayerID);
+                    Gracze.Add(gracz);
                 }
-            }
-            if (paused && ShouldTimePass())
-            {
-                JustUnpaused = true;
-            }
-            if (!paused && !ShouldTimePass())
-            {
-                JustPaused = true;
+                gracz.message = e.ReadAs<int>();
             }
         }
 
@@ -436,7 +407,14 @@ namespace MultiplayerTime
         public void OnTitle(object sender, ReturnedToTitleEventArgs e)
         {
             Gracze.Clear();
+            Me.message = -1;
             invincibilityHeld = false;
+            buffs.Clear();
+            buffsFrozen = false;
+            worldFrozen = false;
+            frozenMonsters.Clear();
+            potwory.Clear();
+            locations.Clear();
         }
 
         private void PreRenderHud(object sender, EventArgs e)
@@ -493,7 +471,6 @@ namespace MultiplayerTime
                         Gracze.Add(new PlayerList(gracz.UniqueMultiplayerID));
                     }
                 }
-                bool paused = !ShouldTimePass();
                 if (Me.message != 1 && (!Context.IsPlayerFree || (Game1.currentMinigame != null && (Game1.currentMinigame.minigameId() == "PrairieKing" || Game1.currentMinigame.minigameId() == nameof(CraneGame) || Game1.currentMinigame.minigameId() == nameof(Slots))) || (!Context.CanPlayerMove && !Game1.player.UsingTool) || Game1.freezeControls || Game1.activeClickableMenu is BobberBar))
                 {
                     this.Helper.Multiplayer.SendMessage(1, "pause?", modIDs: new[] { this.ModManifest.UniqueID });
@@ -504,17 +481,10 @@ namespace MultiplayerTime
                     this.Helper.Multiplayer.SendMessage(0, "pause?", modIDs: new[] { this.ModManifest.UniqueID });
                     Me.message = 0;
                 }
-                if (paused && ShouldTimePass())
-                {
-                    JustUnpaused = true;
-                }
-                if (!paused && !ShouldTimePass())
-                {
-                    JustPaused = true;
-                }
                 UpdateInvincibility();
-                if (JustPaused)
+                if (!ShouldTimePass() && !buffsFrozen)
                 {
+                    buffsFrozen = true;
                     foreach (Buff value in Game1.player.buffs.AppliedBuffs.Values)
                     {
                         buffs.Add(new Buffs(value, value.millisecondsDuration));
@@ -571,73 +541,26 @@ namespace MultiplayerTime
                         }
                     }
                 }
-                if (JustUnpaused)
+                if (ShouldTimePass() && buffsFrozen)
                 {
+                    buffsFrozen = false;
                     buffs.Clear();
                 }
                 if (Context.IsMainPlayer)
                 {
+                    // Compare against the actual world state, so it's released however the freeze ends.
+                    bool shouldFreeze = Context.HasRemotePlayers && !ShouldTimePass();
+                    if (shouldFreeze && !worldFrozen)
+                    {
+                        FreezeWorld();
+                    }
+                    else if (!shouldFreeze && worldFrozen)
+                    {
+                        UnfreezeWorld();
+                    }
                     if (Context.HasRemotePlayers)
                     {
-                        if (JustPaused)
-                        {
-                            timeinterval = Game1.gameTimeInterval > 6800 ? 6800 : Game1.gameTimeInterval;
-                            foreach (Farmer gracz in Game1.getOnlineFarmers())
-                            {
-                                if (gracz.currentLocation != null)
-                                {
-                                    if (!locations.Contains(gracz.currentLocation))
-                                    {
-                                        locations.Add(gracz.currentLocation);
-                                    }
-                                }
-                            }
-                            foreach (GameLocation location in locations)
-                            {
-
-                                for (int k = location.TemporarySprites.Count - 1; k >= 0; k--)
-                                {
-                                    if (location.TemporarySprites[k].bombRadius > 0)
-                                    {
-                                        location.TemporarySprites[k].paused = true;
-                                    }
-                                }
-                                foreach (Character Monsters in location.characters)
-                                {
-                                    if (Monsters is Monster)
-                                    {
-                                        if (Monsters is not Bug)
-                                        {
-                                            Monsters.Halt();
-                                        }
-                                        if (Monsters is GreenSlime || Monsters is SquidKid)
-                                        {
-                                            (Monsters as Monster).moveTowardPlayer(0);
-                                        }
-                                        if (Monsters is Duggy)
-                                        {
-                                            potwory.Add(new Potwory(Monsters as Monster, Monsters.Sprite.currentFrame, (Monsters as Monster).Health));
-                                        }
-                                        if (Monsters is DinoMonster)
-                                        {
-                                            potwory.Add(new Potwory(Monsters as Monster, (Monsters as DinoMonster).totalFireTime, (Monsters as Monster).Health));
-                                        }
-                                        if (Monsters is ShadowShaman && potwory.Count == 0)
-                                        {
-                                            foreach (Character m in location.characters)
-                                            {
-                                                if (m is Monster)
-                                                {
-                                                    potwory.Add(new Potwory(m as Monster, 0, (m as Monster).Health));
-                                                }
-                                            }
-                                        }
-                                        Monsters.Speed = 0;
-                                    }
-                                }
-                            }
-                        }
-                        if (!ShouldTimePass())
+                        if (shouldFreeze)
                         {
                             Game1.gameTimeInterval = timeinterval;
                             foreach (GameLocation location in Game1.locations)
@@ -737,47 +660,6 @@ namespace MultiplayerTime
                                 }
                             }
                         }
-                        if (JustUnpaused)
-                        {
-                            foreach (GameLocation location in locations)
-                            {
-                                foreach (Character Monsters in location.characters)
-                                {
-                                    if (Monsters is Monster)
-                                    {
-                                        if (Monsters.Speed == 0)
-                                        {
-                                            Monsters.Speed = Convert.ToInt32(MonsterInfo(Monsters.Name)[10]);
-                                            if (Monsters is Spiker)
-                                            {
-                                                Monsters.Speed = 14;
-                                            }
-                                            if (Monsters is GreenSlime || Monsters is SquidKid)
-                                            {
-                                                (Monsters as Monster).moveTowardPlayer(Convert.ToInt32(MonsterInfo(Monsters.Name)[9]));
-                                            }
-                                        }
-                                    }
-                                }
-                                for (int k = location.TemporarySprites.Count - 1; k >= 0; k--)
-                                {
-                                    if (location.TemporarySprites[k].bombRadius > 0)
-                                    {
-                                        location.TemporarySprites[k].paused = false;
-                                    }
-                                }
-                            }
-                            foreach (Potwory potwor in potwory)
-                            {
-                                if (potwor.monster is DinoMonster)
-                                {
-                                    (potwor.monster as DinoMonster).totalFireTime = potwor.info + 500;
-                                }
-                                potwor.monster.Health = potwor.Health;
-                            }
-                            potwory.Clear();
-                            locations.Clear();
-                        }
                         if (SKTime && Game1.gameTimeInterval > 4000)
                         {
                             int SKCount = 0;
@@ -798,8 +680,6 @@ namespace MultiplayerTime
                         }
                     }
                 }
-                JustPaused = false;
-                JustUnpaused = false;
             }
         }
 
@@ -840,26 +720,103 @@ namespace MultiplayerTime
             invincibilityHeld = false;
         }
 
-        private static string[] MonsterInfo(string name)
+        private void FreezeWorld()
         {
-            if (name == "Haunted Skull")
+            worldFrozen = true;
+            timeinterval = Game1.gameTimeInterval > 6800 ? 6800 : Game1.gameTimeInterval;
+            foreach (Farmer gracz in Game1.getOnlineFarmers())
             {
-                return MonsterInfo("Lava Bat");
+                if (gracz.currentLocation != null)
+                {
+                    if (!locations.Contains(gracz.currentLocation))
+                    {
+                        locations.Add(gracz.currentLocation);
+                    }
+                }
             }
-            if (name == "Prismatic Slime")
+            foreach (GameLocation location in locations)
             {
-                return MonsterInfo("Green Slime");
+
+                for (int k = location.TemporarySprites.Count - 1; k >= 0; k--)
+                {
+                    if (location.TemporarySprites[k].bombRadius > 0)
+                    {
+                        location.TemporarySprites[k].paused = true;
+                    }
+                }
+                foreach (Character Monsters in location.characters)
+                {
+                    if (Monsters is Monster)
+                    {
+                        frozenMonsters.Add(new FrozenMonster(Monsters as Monster));
+                        if (Monsters is not Bug)
+                        {
+                            Monsters.Halt();
+                        }
+                        if (Monsters is GreenSlime || Monsters is SquidKid)
+                        {
+                            (Monsters as Monster).moveTowardPlayerThreshold.Value = 0;
+                        }
+                        if (Monsters is Duggy)
+                        {
+                            potwory.Add(new Potwory(Monsters as Monster, Monsters.Sprite.currentFrame, (Monsters as Monster).Health));
+                        }
+                        if (Monsters is DinoMonster)
+                        {
+                            potwory.Add(new Potwory(Monsters as Monster, (Monsters as DinoMonster).totalFireTime, (Monsters as Monster).Health));
+                        }
+                        if (Monsters is ShadowShaman && potwory.Count == 0)
+                        {
+                            foreach (Character m in location.characters)
+                            {
+                                if (m is Monster)
+                                {
+                                    potwory.Add(new Potwory(m as Monster, 0, (m as Monster).Health));
+                                }
+                            }
+                        }
+                        Monsters.Speed = 0;
+                    }
+                }
             }
-            if (name == "Stick Bug")
+        }
+
+        private void UnfreezeWorld()
+        {
+            if (!worldFrozen)
             {
-                return MonsterInfo("Rock Crab");
+                return;
             }
-            Dictionary<string, string> monsters = Game1.content.Load<Dictionary<string, string>>("Data\\Monsters");
-            if (!monsters.TryGetValue(name, out string info))
+            worldFrozen = false;
+            foreach (GameLocation location in locations)
             {
-                info = monsters["Green Slime"];
+                for (int k = location.TemporarySprites.Count - 1; k >= 0; k--)
+                {
+                    if (location.TemporarySprites[k].bombRadius > 0)
+                    {
+                        location.TemporarySprites[k].paused = false;
+                    }
+                }
             }
-            return info.Split('/');
+            foreach (FrozenMonster frozen in frozenMonsters)
+            {
+                frozen.monster.Speed = frozen.speed;
+                if (frozen.monster is GreenSlime || frozen.monster is SquidKid)
+                {
+                    frozen.monster.moveTowardPlayerThreshold.Value = frozen.threshold;
+                }
+            }
+            foreach (Potwory potwor in potwory)
+            {
+                if (potwor.monster is DinoMonster)
+                {
+                    (potwor.monster as DinoMonster).totalFireTime = potwor.info + 500;
+                }
+                potwor.monster.Health = potwor.Health;
+            }
+            frozenMonsters.Clear();
+            potwory.Clear();
+            locations.Clear();
         }
 
         private bool ShouldTimePass()
