@@ -68,12 +68,16 @@ namespace MultiplayerTime
         public Monster monster;
         public int speed;
         public int threshold;
+        public int stun;
+        public Vector2 position;
 
         public FrozenMonster(Monster m)
         {
             monster = m;
             speed = m.Speed;
             threshold = m.moveTowardPlayerThreshold.Value;
+            stun = m.stunTime.Value;
+            position = m.Position;
         }
     }
 
@@ -102,7 +106,8 @@ namespace MultiplayerTime
         int savedInvincibilityTimer = 0;
         int savedInvincibilityDuration = 0;
         readonly List<Potwory> potwory = new();
-        readonly List<FrozenMonster> frozenMonsters = new();
+        readonly Dictionary<Monster, FrozenMonster> frozenMonsters = new();
+        double frozenAt = 0;
         readonly List<PlayerList> Gracze = new();
         readonly PlayerList Me = new(0);
         readonly List<GameLocation> locations = new();
@@ -377,7 +382,12 @@ namespace MultiplayerTime
                     gracz = new PlayerList(e.FromPlayerID);
                     Gracze.Add(gracz);
                 }
-                gracz.message = e.ReadAs<int>();
+                int state = e.ReadAs<int>();
+                if (gracz.message != state)
+                {
+                    Monitor.Log($"Player {e.FromPlayerID} pause state: {state}.", LogLevel.Trace);
+                }
+                gracz.message = state;
             }
         }
 
@@ -475,11 +485,13 @@ namespace MultiplayerTime
                 {
                     this.Helper.Multiplayer.SendMessage(1, "pause?", modIDs: new[] { this.ModManifest.UniqueID });
                     Me.message = 1;
+                    Monitor.Log("Local pause state: 1.", LogLevel.Trace);
                 }
                 if (Me.message != 0 && Context.IsPlayerFree && Game1.currentMinigame == null && !Game1.freezeControls && (Context.CanPlayerMove || Game1.player.UsingTool))
                 {
                     this.Helper.Multiplayer.SendMessage(0, "pause?", modIDs: new[] { this.ModManifest.UniqueID });
                     Me.message = 0;
+                    Monitor.Log("Local pause state: 0.", LogLevel.Trace);
                 }
                 UpdateInvincibility();
                 if (!ShouldTimePass() && !buffsFrozen)
@@ -596,6 +608,13 @@ namespace MultiplayerTime
                                 {
                                     if (Monsters is Monster)
                                     {
+                                        Monster monster = Monsters as Monster;
+                                        if (!frozenMonsters.ContainsKey(monster))
+                                        {
+                                            frozenMonsters[monster] = new FrozenMonster(monster);
+                                        }
+                                        // A stunned monster can't move or act, so nothing glides or jumps mid-freeze.
+                                        monster.stunTime.Value = Math.Max(monster.stunTime.Value, 100);
                                         if (Monsters is Bat || Monsters is Ghost || Monsters is DustSpirit || Monsters is DwarvishSentry || Monsters is DinoMonster)
                                         {
                                             Monsters.xVelocity = 0f;
@@ -723,6 +742,7 @@ namespace MultiplayerTime
         private void FreezeWorld()
         {
             worldFrozen = true;
+            frozenAt = Game1.currentGameTime.TotalGameTime.TotalSeconds;
             timeinterval = Game1.gameTimeInterval > 6800 ? 6800 : Game1.gameTimeInterval;
             foreach (Farmer gracz in Game1.getOnlineFarmers())
             {
@@ -748,7 +768,7 @@ namespace MultiplayerTime
                 {
                     if (Monsters is Monster)
                     {
-                        frozenMonsters.Add(new FrozenMonster(Monsters as Monster));
+                        frozenMonsters[Monsters as Monster] = new FrozenMonster(Monsters as Monster);
                         if (Monsters is not Bug)
                         {
                             Monsters.Halt();
@@ -779,6 +799,7 @@ namespace MultiplayerTime
                     }
                 }
             }
+            Monitor.Log($"Time frozen: {frozenMonsters.Count} monsters held.", LogLevel.Trace);
         }
 
         private void UnfreezeWorld()
@@ -798,9 +819,16 @@ namespace MultiplayerTime
                     }
                 }
             }
-            foreach (FrozenMonster frozen in frozenMonsters)
+            List<string> moved = new();
+            foreach (FrozenMonster frozen in frozenMonsters.Values)
             {
                 frozen.monster.Speed = frozen.speed;
+                frozen.monster.stunTime.Value = frozen.stun;
+                float tiles = Vector2.Distance(frozen.monster.Position, frozen.position) / 64f;
+                if (tiles >= 0.25f)
+                {
+                    moved.Add($"{frozen.monster.Name} {tiles:0.0} tiles");
+                }
                 if (frozen.monster is GreenSlime || frozen.monster is SquidKid)
                 {
                     frozen.monster.moveTowardPlayerThreshold.Value = frozen.threshold;
@@ -814,6 +842,8 @@ namespace MultiplayerTime
                 }
                 potwor.monster.Health = potwor.Health;
             }
+            double seconds = Game1.currentGameTime.TotalGameTime.TotalSeconds - frozenAt;
+            Monitor.Log($"Time resumed after {seconds:0.0}s." + (moved.Count > 0 ? $" Moved while frozen: {string.Join(", ", moved)}." : ""), LogLevel.Trace);
             frozenMonsters.Clear();
             potwory.Clear();
             locations.Clear();
